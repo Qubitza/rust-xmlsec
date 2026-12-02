@@ -16,7 +16,7 @@ use crate::XmlSecResult;
 use crate::XmlDocument;
 use crate::XmlNode;
 
-use std::mem::{forget, MaybeUninit};
+use std::mem::forget;
 use std::os::raw::c_uchar;
 use std::path::PathBuf;
 use std::ptr::null_mut;
@@ -25,8 +25,8 @@ use std::sync::Once;
 
 thread_local! {
     static THREAD_URI_MAP: RefCell<HashMap<String, UriResource>> = RefCell::new(HashMap::new());
-    static THREAD_EXECUTING: Cell<bool> = Cell::new(false);
-    static INIT_IO: Once = Once::new();
+    static THREAD_EXECUTING: Cell<bool> = const { Cell::new(false) };
+    static INIT_IO: Once = const { Once::new() };
 }
 
 #[derive(Clone)]
@@ -44,79 +44,60 @@ struct MemCtx {
     offset: usize,
 }
 
-#[repr(C)]
-struct IoCtx {
-    kind: i32, // 0 = File, 1 = Memory
-    file: MaybeUninit<File>,
-    memory:  MaybeUninit<MemCtx>,
+enum IoCtx {
+    File(File),
+    Memory(MemCtx),
 }
 
 unsafe extern "C" fn io_match_callback(filename: *const c_char) -> c_int {
     if filename.is_null() { return 0; }
-    let uri = CStr::from_ptr(filename).to_string_lossy().into_owned();
+    let uri = unsafe { CStr::from_ptr(filename) }.to_string_lossy().into_owned();
     let matched = THREAD_URI_MAP.with(|map| map.borrow().contains_key(&uri));
     if matched { 1 } else { 0 }
 }
 
 unsafe extern "C" fn io_open_callback(filename: *const c_char) -> *mut c_void {
     if filename.is_null() { return null_mut(); }
-    let uri = CStr::from_ptr(filename).to_string_lossy().into_owned();
+    let uri = unsafe { CStr::from_ptr(filename) }.to_string_lossy().into_owned();
     let resource_opt = THREAD_URI_MAP.with(|map| map.borrow().get(&uri).cloned());
     match resource_opt {
-        Some(UriResource::Path(p)) => {
-            match File::open(p) {
-                Ok(f) => {
-                    let file_ctx = IoCtx {
-                        kind: 0,
-                        file: MaybeUninit::new(f),
-                        memory:  MaybeUninit::uninit(),
-                    };
-                    Box::into_raw(Box::new(file_ctx)) as *mut c_void
-                },
-                Err(_) => null_mut(),
-            }
+        Some(UriResource::Path(p)) => match File::open(p) {
+            Ok(file) => Box::into_raw(Box::new(IoCtx::File(file))) as *mut c_void,
+            Err(_) => null_mut(),
         },
         Some(UriResource::Data(data)) => {
-            let memory_ctx = MemCtx { data, offset: 0 };
-            let ctx = IoCtx {
-                kind: 1,
-                file: MaybeUninit::uninit(),
-                memory:  MaybeUninit::new(memory_ctx),
-            };
-            Box::into_raw(Box::new(ctx)) as *mut c_void
+            let memory = MemCtx { data, offset: 0 };
+            Box::into_raw(Box::new(IoCtx::Memory(memory))) as *mut c_void
         },
         None => null_mut(),
     }
 }
 
 unsafe extern "C" fn io_read_callback(ctx: *mut c_void, buffer: *mut c_char, len: c_int) -> c_int {
-    if ctx.is_null() || buffer.is_null() { return -1; }
-    let ctx = &mut *(ctx as *mut IoCtx);
-    match ctx.kind {
-        0 => {
-            let file = ctx.file.assume_init_mut();
-            let buf = slice::from_raw_parts_mut(buffer as *mut u8, len as usize);
+    if ctx.is_null() || buffer.is_null() || len < 0 { return -1; }
+    let ctx = unsafe { &mut *(ctx as *mut IoCtx) };
+    match ctx {
+        IoCtx::File(file) => {
+            let buf = unsafe { slice::from_raw_parts_mut(buffer as *mut u8, len as usize) };
             match file.read(buf) {
                 Ok(n) => n as c_int,
                 Err(_) => -1,
             }
         }
-        1 => {
-            let mem = ctx.memory.assume_init_mut();
-            let remaining = mem.data.len() - mem.offset;
+        IoCtx::Memory(mem) => {
+            let remaining = mem.data.len().saturating_sub(mem.offset);
             let to_read = remaining.min(len as usize);
-            let dst = slice::from_raw_parts_mut(buffer as *mut u8, to_read);
+            let dst = unsafe { slice::from_raw_parts_mut(buffer as *mut u8, to_read) };
             dst.copy_from_slice(&mem.data[mem.offset..mem.offset + to_read]);
             mem.offset += to_read;
             to_read as c_int
         }
-        _ => -1,
     }
 }
 
 unsafe extern "C" fn io_close_callback(ctx: *mut c_void) -> c_int {
     if ctx.is_null() { return -1; }
-    drop(Box::from_raw(ctx as *mut IoCtx));
+    drop(unsafe { Box::from_raw(ctx as *mut IoCtx) });
     0
 }
 
